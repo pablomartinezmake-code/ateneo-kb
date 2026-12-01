@@ -798,6 +798,15 @@ def main() -> None:
                 "first": printed[0],
                 "last": printed[-1],
             }
+            counts = Counter(int(label) for label in printed if label.isdecimal())
+            if counts:
+                low, high = min(counts), max(counts)
+                page_model.update(
+                    min_numeric_page=low,
+                    max_numeric_page=high,
+                    duplicate_numeric_page_anchors=sum(counts.values()) - len(counts),
+                    missing_numeric_pages=high - low + 1 - len(counts),
+                )
         print(f"Folios:    {len(printed)} anclas de página impresa del EPUB")
     elif converter == "rapidocr":
         markdown = convert_with_rapidocr(input_path)

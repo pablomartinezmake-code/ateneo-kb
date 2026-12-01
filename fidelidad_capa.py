@@ -62,7 +62,8 @@ from typing import Any, Iterable
 # 2026-09-16 y por eso la versión lo dice: ver SIGLA, más abajo. No tocar sin
 # volver a medir la KB entera. 2026-09-28.1-kb: añade la quinta marca
 # (diacríticos); las cuatro primeras y sus cifras no se mueven.
-DETECTOR_VERSION = "2026-09-28.1-kb"
+# 2026-12-01.1-kb: distinguish technical identifiers from damaged signs.
+DETECTOR_VERSION = "2026-12-01.1-kb"
 DETECTOR_ORIGIN = "mesa-de-traduccion/corpus/biblioteca/fidelidad.py"
 
 _LETRA = r"a-zA-ZáéíóúüñÁÉÍÓÚÜÑ"
@@ -76,7 +77,20 @@ MARCA_DIGITO = re.compile(rf"[{_LETRA}]+[0-9]+[{_LETRA}]+")
 # 2. Signo tipográfico incrustado entre letras: `h11l·cmos`, `c|ue`, `Bewu~tsein`.
 #    La barra `/` NO está, deliberadamente: en markdown venido de EPUB disparaba
 #    el 99,8 % del ruido con rutas internas del libro electrónico.
-MARCA_SIGNO = re.compile(rf"[{_LETRA}]+[·|•¡¿\\_~^<>«»][{_LETRA}]+")
+MARCA_SIGNO = re.compile(
+    rf"[{_LETRA}]+[·|•¡¿\\_~^<>«»][{_LETRA}]+"
+    r"|(?<!\S)_(?!\S)|_(?=[·|•\\~^�])|(?<=[·|•\\~^�])_"
+)
+# Keep any trailing underscores visible (e.g. the damaged suffix in max_tokens_~).
+IDENTIFICADOR = re.compile(r"\b[A-Za-z][A-Za-z0-9]*(?:_+[A-Za-z0-9]+)+(?=_*\b)")
+
+
+def signos_de_unidad(texto: str) -> list[str]:
+    # Mask only identifier underscores so neighbouring broken signs remain visible.
+    if "_" in texto:
+        texto = IDENTIFICADOR.sub(lambda m: m[0].replace("_", " "), texto)
+    return MARCA_SIGNO.findall(texto)
+
 
 # 3. Palabra larga sin una sola vocal: `llnc`, `ntrc`, `dndcs`.
 MARCA_SIN_VOCAL = re.compile(rf"^[{_LETRA}]{{4,}}$")
@@ -293,7 +307,7 @@ def marcas_de_unidad(texto: str) -> dict[str, int]:
             sin_vocal += 1
     return {
         "digit": len(MARCA_DIGITO.findall(texto)),
-        "sign": len(MARCA_SIGNO.findall(texto)),
+        "sign": len(signos_de_unidad(texto)),
         "vowelless": sin_vocal,
         "consonants": len(MARCA_CONSONANTES.findall(texto)),
         "acronyms": siglas,
@@ -384,7 +398,7 @@ def medir_unidades(
         # Solo las dos marcas que devuelven el token que las disparó. La de
         # `sin_vocal` no entra: no cambia el reparto y contarla obligaría a
         # rehacer su bucle.
-        for token in MARCA_SIGNO.findall(texto) + MARCA_DIGITO.findall(texto):
+        for token in signos_de_unidad(texto) + MARCA_DIGITO.findall(texto):
             vistos[token] = vistos.get(token, 0) + 1
 
     fuertes = acumulado["digit"] + acumulado["sign"] + acumulado["vowelless"]
