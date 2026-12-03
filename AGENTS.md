@@ -83,6 +83,7 @@ python palabras_partidas.py --censo 01_raw/books/*.md           # cuánto parte 
 
 - Una cita literal se copia **de la fuente**, no de la ficha ni del resumen de otro agente.
 - La página se lee **en la imagen de esa página**, no se calcula desde otra hoja.
+- Para citar un dato de una tabla PDF, localiza la tabla con el texto extraído y comprueba en la imagen de esa misma página el valor, la fila y el encabezado de columna, incluso si la capa de texto está limpia.
 - Una cita que va a salir fuera la coteja alguien que no la escribió: releerse repite el mismo error.
 
 ## Salas de lectura

@@ -146,3 +146,26 @@ def test_curated_room(library, course):
     else:
         assert book["lista"] == "Curso"
 
+
+def test_reading_an_uncatalogued_source_requires_opt_in(library):
+    raw = "01_raw/books/sample.md"
+    (library / raw).write_text("<!-- pdf_page: 003 -->\nA sample passage.", encoding="utf-8")
+    definition = {
+        "titulo": "Sample", "miembros": {}, "subtemas": [],
+        "listas": {"a": {"etiqueta": "Reading", "nombre": "Reading", "fuente": "list.md"}},
+        "sin_ficha": [{"entrada": "Sample text", "lista": "a", "raw": raw}],
+    }
+    path = library / "04_ops/salas/sample.json"
+    path.write_text(json.dumps(definition), encoding="utf-8")
+    _, data = build(library, "sample")
+    assert data["libros"] == []
+
+    definition["incluir_sin_ficha"] = True
+    path.write_text(json.dumps(definition), encoding="utf-8")
+    out, data = build(library, "sample")
+    book, = data["libros"]
+    assert book["lista"] == "Reading" and book["id"] == "sample"
+    assert book["u"] == [{"e": "PDF p. 3", "t": "A sample passage."}]
+    assert (out / unquote(book["raw_uri"])).resolve() == library / raw
+    assert book["ficha"] == book["ficha_cuerpo"] == "" and book["actos"] == []
+
