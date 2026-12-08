@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 from urllib.parse import quote
 
@@ -319,6 +320,71 @@ def libros_sin_ficha(defin: dict, libros: list[dict]) -> list[dict]:
     return salida
 
 
+_RADAR_LIBRO = re.compile(r"^- (?:`(?P<raw>[^`]+)`|\[\[(?P<ficha>[^|\]]+)\|(?P<titulo>.+?)\]\]) — (?P<resto>.+)$")
+_RADAR_HOJA = re.compile(r"^  - (?P<hoja>.+?) — (?P<autores>[^:]+): (?P<pasaje>.+)$")
+
+
+def _enlazar_en_radar(origen: Path, destino: Path) -> None:
+    """Publica el alias por reemplazo: nunca escribe sobre un enlace al original."""
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    if destino.exists() and destino.samefile(origen):
+        return
+    with tempfile.TemporaryDirectory(dir=destino.parent) as carpeta:
+        temporal = Path(carpeta) / "alias"
+        try:
+            os.link(origen, temporal)
+        except OSError:
+            try:
+                temporal.symlink_to(os.path.relpath(origen, destino.parent))
+            except (ValueError, OSError):
+                shutil.copyfile(origen, temporal)
+        temporal.replace(destino)
+
+
+def radar_de_la_sala(pagina: str, salida: Path) -> dict | None:
+    """La sección «## El radar» de sala-<sala>.md, tal como la escribió sala.py, en datos para la página.
+
+    No vuelve a correr el radar: lee lo que la sala ya dice, así la página y el .md no pueden discrepar.
+    Las capas y los PDF de los candidatos sin ficha se enlazan en radar/.
+    """
+    if "\n## El radar" not in pagina:
+        return None
+    seccion = pagina.split("\n## El radar", 1)[1].split("\n## ", 1)[0]
+    lineas = seccion.splitlines()
+    nota = next((l for l in lineas[1:] if l.strip() and not l.startswith(("#", "-", " "))), "")
+    radar, grupo = {"nota": nota, "sin_ficha": [], "con_ficha": []}, None
+    for l in lineas:
+        if l.startswith("### "):
+            grupo = "sin_ficha" if l.startswith("### Sin ficha") else "con_ficha"
+            continue
+        m, h = _RADAR_LIBRO.match(l), _RADAR_HOJA.match(l)
+        if m and grupo:
+            partes = m["resto"].split(" · ")
+            desde = partes.pop()[len("en el radar desde "):] if partes[-1].startswith("en el radar desde ") else ""
+            fila = {"recuento": partes[0], "avisos": " · ".join(partes[1:]), "desde": desde, "hojas": []}
+            if m["raw"]:
+                ruta = KB / m["raw"]
+                fila |= {"raw": m["raw"], "titulo": ruta.stem.replace("-", " "), "capa": "", "pdf": ""}
+                n = len(radar["sin_ficha"])
+                if ruta.resolve().is_relative_to((KB / "01_raw").resolve()) and ruta.is_file():
+                    fila["capa"] = f"radar/{n}.md"
+                    _enlazar_en_radar(ruta, salida / fila["capa"])
+                    original, _ = original_de(m["raw"])
+                    if original.lower().endswith(".pdf"):
+                        fila["pdf"] = f"radar/{n}.pdf"
+                        _enlazar_en_radar(KB / original, salida / fila["pdf"])
+            else:
+                fila |= {"ficha": m["ficha"], "titulo": m["titulo"]}
+            radar[grupo].append(fila)
+        elif h and grupo and radar[grupo]:
+            fila = radar[grupo][-1]
+            pagina_pdf = re.fullmatch(r"PDF p\. (\d+)(?: \[notas\])?", h["hoja"])
+            enlace = f"{fila['pdf']}#page={int(pagina_pdf[1])}" if pagina_pdf and fila.get("pdf") else ""
+            fila["hojas"].append({"hoja": h["hoja"], "autores": h["autores"], "pasaje": h["pasaje"],
+                                  "enlace": enlace})
+    return radar
+
+
 def main() -> None:
     sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
@@ -400,10 +466,21 @@ def main() -> None:
     datos = {"sala": titulo_sala, "libros": libros}
     if estante:
         datos["estante"] = estante
+    radar = radar_de_la_sala(pagina, salida)
+    if radar:
+        datos["radar"] = radar
+    aliases = {c[campo] for c in (radar or {}).get("sin_ficha", []) for campo in ("capa", "pdf") if c[campo]}
+    resumen = salida / "resumen.json"
+    anterior = json.loads(resumen.read_text(encoding="utf-8")) if resumen.is_file() else {}
     (salida / "datos.js").write_text("window.SALA = " + json.dumps(datos, ensure_ascii=False) + ";\n", encoding="utf-8")
     shutil.copyfile(_AQUI / "consulta_sala.html", salida / "index.html")
     shutil.copyfile(_AQUI / "consulta_sala.js", salida / "consulta_sala.js")
     total = sum(len(l["u"]) for l in libros)
+    for alias in set(anterior.get("archivos_radar", [])) - aliases:
+        if re.fullmatch(r"radar/\d+\.(?:md|pdf)", alias):
+            (salida / alias).unlink(missing_ok=True)
+    resumen.write_text(json.dumps({"huella_pagina": derivador.huella_pagina(pagina), "archivos_radar": sorted(aliases)}),
+                       encoding="utf-8")
     print(f"\nFuentes: {len(libros)} · Unidades: {total} → {(salida / 'index.html').as_uri()}")
 
 

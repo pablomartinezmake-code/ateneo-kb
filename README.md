@@ -16,6 +16,7 @@ El caso que lo originó, contado en un ensayo: [¿El fin de las alucinaciones?](
 
 - **Guarda la fuente tal como llegó.** Cada libro, artículo o página entra en `01_raw/` con su original, su conversión a Markdown y un `.meta.json` que registra de dónde salió el texto. Nadie edita esa carpeta después.
 - **Monta salas de lectura con tus propios libros.** Reúne una mesa temática en local (por materia, listas o programa de curso): la máquina puede proponer libros por vocabulario, tú ratificas quién entra, y el lector local permite buscar en toda la sala a la vez, leer la página junto a su ficha y abrir el original en esa hoja.
+- **Localiza co-menciones.** El radar reúne textos que nombran a varios autores y la matriz deja abrir las páginas donde se cruzan dos escuelas.
 - **Mide cuánto fiarse de la capa de texto.** Un testigo sucio no miente: calla. Un escaneo roto convierte `también` en `tambi6n`, borra tildes o parte `sugestión` en `su gestión`, y una búsqueda literal devuelve cero donde la frase sí estaba. La ingesta mide la capa y avisa antes de que nadie copie una cita.
 - **Busca sin engañarse.** `buscar_tolerante.py` encuentra las palabras que partió el reconocimiento óptico, los guiones blandos y las ligaduras, y separa los aciertos seguros de los que debe mirar una persona. Un cero de búsqueda no es un cero.
 - **Para al agente en la puerta.** En la biblioteca de la que sale este repositorio, once ficheros de `01_raw/` resultaron ser resúmenes escritos por un agente —título, autores, *Abstract*, *Key Findings*— sin la fuente detrás, y sostenían diez fichas dadas por firmes. Un candado de `pre-commit` aborta el commit si intenta entrar un resumen disfrazado de fuente, una ficha sin procedencia o una nota fuera del índice.
@@ -81,6 +82,19 @@ El índice queda en `tmp/sala-sentido/<nombre>/`. Volver a indexar solo recalcul
 Qué pide: la primera vez descarga BGE-M3 (unos 2,2 GB) y otros 2,2 GB si usas `--reranker`. Después funciona sin conexión. Hacen falta entre 8 y 16 GB de RAM. En CPU es manejable para una sala pequeña, de 5 a 20 textos; para 50 libros o más conviene una GPU con CUDA (`--device cuda`).
 
 Qué no hace: encuentra vecinos de tema, también entre lenguas, pero no verifica que una cita exista ni fija un folio. `PDF p. N` es la hoja del fichero. El pasaje y el folio impreso se leen en el PDF o el EPUB original antes de citar.
+
+## Radar de co-mención y cruce de escuelas
+
+Al abrir un hilo, puedes buscar qué textos nombran juntos a varios autores. La idea de cruzar las citas de distintas escuelas viene de Evgeny Morozov (X, diciembre de 2026). Aquí se buscan menciones. **Nombrar no es citar.**
+
+```sh
+python 04_ops/scripts/radar_comencion.py --minimo 2 --muestra 3 Kant Hume Locke
+python 04_ops/scripts/radar_comencion.py Kant Leibniz --frente Hume Locke --minimo-lado 1 --html tmp/cruce
+```
+
+El primer comando separa el cuerpo y las notas de la bibliografía final y el índice. El cruce distingue además las notas finales y las hojas dominadas por referencias. Abre `tmp/cruce/index.html` y elige una celda para leer el pasaje. Una hoja puente reúne autores de ambos lados. Si hay PDF y marca de hoja, el enlace `#page=N` abre esa hoja del fichero. En textos sin paginación se comparan bloques de 3.000 bytes.
+
+Para llevar los candidatos a una sala, añade por ejemplo `"radar": {"autores": ["Kant", "Hume", "Locke"], "minimo": 2}` a su JSON. Al regenerarla, el índice conserva la fecha de llegada de cada candidato y el lector muestra las muestras de cuerpo antes que las de notas. Para repetir una búsqueda por consola, `--memoria tmp/radar.json` permite medir solo los ficheros nuevos o modificados.
 
 ## Lo que no es
 

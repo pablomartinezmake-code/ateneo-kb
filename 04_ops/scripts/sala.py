@@ -1,5 +1,6 @@
 """Genera el índice Markdown de una sala temática, por listas o por programa."""
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -220,6 +221,101 @@ def por_subtema(out: list, filas: list, clave, linea, sub: list) -> None:
             out.append("")
 
 
+_DESDE = re.compile(r"^- (?:`([^`]+)`|\[\[([^|\]]+)\|).*· en el radar desde (\d{4}-\d{2}-\d{2})", re.M)
+
+
+def seccion_radar(sala: str, definicion: dict, en_sala: set[str],
+                  raws_en_sala: set[str] | None = None) -> tuple[list[str], str]:
+    """Sección «El radar» de la sala: libros que nombran a la vez a los autores del hilo (`radar` en la definición).
+
+    La fecha de llegada se conserva en el índice aunque se borre la caché.
+    Devuelve (líneas, resumen para la consola).
+    """
+    conf = definicion.get("radar")
+    if not conf:
+        return [], ""
+    import radar_comencion as RC
+    autores = {a.split("|")[0]: a.split("|") for a in conf["autores"]}
+    filas, mirados = RC.radar_memorizado(RAW, autores, KB / "tmp" / f"cache-radar-{sala}.json")
+    fichas = RC.fichas_por_raw()
+    destino = KB / "02_wiki" / "indices" / f"sala-{sala}.md"
+    previo = destino.read_text(encoding="utf-8") if destino.exists() else ""
+    desde = {m[1] or m[2]: m[3] for m in _DESDE.finditer(previo)}
+    hoy = date.today().isoformat()
+    minimo = conf.get("minimo", 4)
+    sin_ficha, fuera = [], []
+    for f in filas:
+        if f.autores_cuerpo < minimo:
+            break
+        rel = f.ruta.resolve().relative_to(KB).as_posix()
+        if raws_en_sala and rel in raws_en_sala:
+            continue
+        suyas = [Path(x).stem for x in fichas.get(rel, [])]
+        if not suyas:
+            sin_ficha.append((f, rel))
+        elif not any(s in en_sala for s in suyas) and suyas[0] not in {x[2] for x in fuera}:
+            fuera.append((f, rel, suyas[0]))   # una ficha puede declarar varios testigos
+    sin_ficha, fuera = sin_ficha[:conf.get("max", 15)], fuera[:conf.get("max_fuera", 10)]
+
+    def recuento(f) -> str:
+        return ", ".join(f"{a} {n}" for a, n in f.cuerpo.items() if n)
+
+    out = ["## El radar: libros que nombran a la vez a los autores del hilo", "",
+           f"Generado con `04_ops/scripts/radar_comencion.py` ({RC.VERSION}) sobre todo `01_raw`, con "
+           f"{len(autores)} autores: {', '.join(autores)}. Salen los que nombran a {minimo} o más en el cuerpo y las "
+           "notas. La bibliografía final y el índice quedan fuera del recuento. Nombrar no es citar: abre el "
+           "pasaje antes de sacar conclusiones. La sala solo incorpora candidatos cuando los ratificas.", ""]
+    nuevos = 0
+    out += [f"### Sin ficha ({len(sin_ficha)})", ""]
+    for f, rel in sin_ficha:
+        fecha = desde.get(rel, hoy)
+        nuevos += rel not in desde
+        out.append(f"- `{rel}` — {f.autores_cuerpo} autores: {recuento(f)} · {avisos(ficha_raw(rel))} · "
+                   f"en el radar desde {fecha}")
+        _, epub = RC.original_del_testigo(f.ruta)
+        for hoja, quienes, pasaje in RC.muestra(f.ruta.read_bytes(), f.lugares, distinguir_notas=True, epub=epub):
+            out.append(f"  - {hoja} — {', '.join(quienes)}: {pasaje}")
+    out += ["", f"### Con ficha, fuera de la sala ({len(fuera)})", ""]
+    for f, rel, ficha in fuera:
+        fecha = desde.get(ficha, hoy)
+        nuevos += ficha not in desde
+        texto = (FUENTES / f"{ficha}.md").read_text(encoding="utf-8") if (FUENTES / f"{ficha}.md").exists() else ""
+        out.append(f"- [[{ficha}|{titulo(texto, ficha)}]] — {f.autores_cuerpo} autores: {recuento(f)} · "
+                   f"en el radar desde {fecha}")
+    out.append("")
+    return out, (f"radar: {len(sin_ficha)} sin ficha, {len(fuera)} con ficha fuera de la sala, {nuevos} nuevos hoy; "
+                 f"{mirados} ficheros medidos de nuevo")
+
+
+def huella_pagina(texto: str) -> str:
+    """Identifica el contenido de la sala sin la línea con la fecha de generación."""
+    cuerpo = "\n".join(l for l in texto.splitlines() if not l.startswith("> Generada por "))
+    return hashlib.sha256(cuerpo.encode("utf-8")).hexdigest()
+
+
+def rehacer_consulta(sala: str) -> None:
+    carpeta = KB / "tmp" / f"consulta-sala-{sala}"
+    if not carpeta.is_dir():
+        return
+    resumen = carpeta / "resumen.json"
+    previa = json.loads(resumen.read_text(encoding="utf-8")).get("huella_pagina") if resumen.is_file() else None
+    pagina = (KB / "02_wiki" / "indices" / f"sala-{sala}.md").read_text(encoding="utf-8")
+    if previa != huella_pagina(pagina):
+        subprocess.run([sys.executable, "-X", "utf8", str(Path(__file__).with_name("consulta_sala.py")), sala],
+                       check=True)
+
+
+def guardar_indice(sala: str, definicion: dict, out: list[str], fichas: set[str],
+                   raws: set[str] | None = None) -> Path:
+    radar, resumen = seccion_radar(sala, definicion, fichas, raws)
+    destino = KB / "02_wiki" / "indices" / f"sala-{sala}.md"
+    destino.write_text("\n".join(out + radar).rstrip() + "\n", encoding="utf-8")
+    guardar_memoria()
+    if resumen:
+        print(resumen)
+    return destino
+
+
 def sala_por_listas(sala: str, definicion: dict) -> None:
     """Agrupa fichas y testigos por las listas declaradas."""
     miembros, testigos = definicion["miembros"], definicion.get("testigos", {})
@@ -310,9 +406,8 @@ def sala_por_listas(sala: str, definicion: dict) -> None:
                 out.append(linea + (f" · {s['nota']}" if s.get("nota") else ""))
             out.append("")
 
-    destino = KB / "02_wiki" / "indices" / f"sala-{sala}.md"
-    destino.write_text("\n".join(out).rstrip() + "\n", encoding="utf-8")
-    guardar_memoria()
+    raws = {s["raw"] for s in con_texto} if definicion.get("incluir_sin_ficha") else set()
+    destino = guardar_indice(sala, definicion, out, set(miembros), raws)
     print(f"{destino.relative_to(KB)}: {len(dentro)} dentro, {len(propuestas)} fichas propuestas, "
           f"{len(sin_ficha)} entradas sin ficha ({len(con_texto)} con texto)")
 
@@ -369,9 +464,8 @@ def sala_por_programa(sala: str, definicion: dict) -> None:
         out += [linea(k, f"clase {n}; {motivo}") for n, k, motivo in propuestas]
         out.append("")
 
-    destino = KB / "02_wiki" / "indices" / f"sala-{sala}.md"
-    destino.write_text("\n".join(out).rstrip() + "\n", encoding="utf-8")
-    guardar_memoria()
+    destino = guardar_indice(sala, definicion, out, {obras[k]["ficha"] for k in leidas if obras[k].get("ficha")},
+                             {obras[k]["testigo"] for k in leidas})
     print(f"{destino.relative_to(KB)}: {len(clases)} clases, {len(leidas)} obras con texto, "
           f"{len(propuestas)} propuestas, {sum(len(c.get('sin_texto', [])) for c in clases)} sin texto")
 
@@ -379,7 +473,14 @@ def sala_por_programa(sala: str, definicion: dict) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sala", type=nombre_sala)
-    sala = parser.parse_args().sala
+    parser.add_argument("--sin-consulta", action="store_true", help="generar solo el índice Markdown")
+    args = parser.parse_args()
+    generar(args.sala)
+    if not args.sin_consulta:
+        rehacer_consulta(args.sala)
+
+
+def generar(sala: str) -> None:
     if CACHE.exists():
         MEMORIA.update(json.loads(CACHE.read_text(encoding="utf-8")))
     definicion = json.loads((KB / "04_ops" / "salas" / f"{sala}.json").read_text(encoding="utf-8"))
@@ -495,9 +596,7 @@ def main() -> None:
                 out.append(f"- `{s['id']}` — {coma(s['por_mil'])}‰ ({miles(s['palabras'])} palabras){entra} · {avisos(s)}")
             out.append("")
 
-    destino = KB / "02_wiki" / "indices" / f"sala-{sala}.md"
-    destino.write_text("\n".join(out).rstrip() + "\n", encoding="utf-8")
-    guardar_memoria()
+    destino = guardar_indice(sala, definicion, out, {f["id"] for f in dentro})
     print(f"{destino.relative_to(KB)}: {len(dentro)} dentro, {len(propuestas)} fichas propuestas, "
           f"{len(sueltos)} sin ficha")
 

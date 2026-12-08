@@ -16,6 +16,7 @@ The case behind it, told as an essay: [The End of Hallucinations?](https://pablo
 
 - **Keeps the source as it arrived.** Every book, paper or web page enters `01_raw/` with its original file, its Markdown conversion and a `.meta.json` recording where the text comes from. Nobody edits that folder afterwards.
 - **Builds local reading rooms from your own books.** Assemble a thematic desk by topic, lists or syllabus: the machine can suggest books by vocabulary, you ratify who enters, and the offline browser reader searches the whole room at once, shows the page beside its research note and opens the original file on that sheet.
+- **Finds co-mentions.** The radar lists texts that name several authors, and the matrix opens the pages where two schools meet.
 - **Measures how far to trust the text layer.** A corrupted witness does not lie: it stays silent. A broken scan turns `también` into `tambi6n`, strips diacritics or splits a word in two, so a literal search returns zero where the sentence was actually sitting. Ingestion measures the layer and warns before anyone copies a quotation.
 - **Searches without fooling itself.** `buscar_tolerante.py` catches words broken by OCR, soft hyphens and typographic ligatures, and separates safe hits from those a person must inspect. A zero from a search is not a zero.
 - **Stops the agent at the door.** In the private library this repository grew out of, eleven files inside `01_raw/` turned out to be summaries written by an agent — title, authors, *Abstract*, *Key Findings* — with no primary source behind them, backing ten notes marked as firm. A `pre-commit` hook aborts the commit if a summary dressed up as a source, an unattributed note or an unindexed file tries to slip in.
@@ -83,6 +84,19 @@ The index lives in `tmp/sala-sentido/<name>/`. Re-indexing only recomputes texts
 Requirements: the first run downloads BGE-M3 (about 2.2 GB), plus another 2.2 GB if you use `--reranker`. After that it runs offline. It needs 8–16 GB of RAM. A CPU is workable for a small room of 5–20 texts; for 50 books or more a CUDA GPU is recommended (`--device cuda`).
 
 Limits: it finds topical neighbours, across languages too, but it does not verify that a quotation exists or fix a printed page number. `PDF p. N` is the sheet of the file. Read the passage and the printed page in the original PDF or EPUB before quoting.
+
+## Co-mention radar and cross-school matrix
+
+When opening a research thread, you can look for texts that name several authors together. The idea of cross-examining citations to different schools comes from Evgeny Morozov (X, December 2026). This tool searches for mentions. **Naming is not citing.**
+
+```sh
+python 04_ops/scripts/radar_comencion.py --minimo 2 --muestra 3 Kant Hume Locke
+python 04_ops/scripts/radar_comencion.py Kant Leibniz --frente Hume Locke --minimo-lado 1 --html tmp/cruce
+```
+
+The first command separates body text and notes from the final bibliography and index. The matrix also distinguishes endnotes and pages dominated by references. Open `tmp/cruce/index.html` and select a cell to read a passage. A bridge page names authors from both sides. Where a PDF and a page marker are available, the `#page=N` link opens that sheet of the file. Unpaginated texts are compared in blocks of 3,000 bytes.
+
+To show candidates in a reading room, add a field such as `"radar": {"autores": ["Kant", "Hume", "Locke"], "minimo": 2}` to its JSON. Rebuilding the room preserves each candidate’s arrival date in the index. The reader shows body passages before notes. For repeat searches on the command line, `--memoria tmp/radar.json` rescans only new or changed files.
 
 ## What it is not
 

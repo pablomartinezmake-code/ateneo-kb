@@ -79,6 +79,8 @@ python buscar_tolerante.py --auditar palabra 01_raw/books/*.md  # enseña las du
 python palabras_partidas.py --censo 01_raw/books/*.md           # cuánto parte cada fichero
 ```
 
+Al abrir un hilo, usa `04_ops/scripts/radar_comencion.py` con sus autores. Para cruzar dos escuelas, añade `--frente` y genera la matriz con `--html tmp/cruce`. Abre el pasaje y comprueba si los nombres aparecen en cuerpo, notas o bibliografía antes de proponer una lectura. Nombrar no es citar.
+
 ## Citar
 
 - Una cita literal se copia **de la fuente**, no de la ficha ni del resumen de otro agente.

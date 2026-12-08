@@ -39,6 +39,14 @@ h2:first-child{margin-top:0}
 .clase-q{font-family:var(--display);font-style:italic;font-size:13.5px;line-height:1.35;color:var(--muted);margin-bottom:6px}
 .sin-texto{font-family:var(--body);font-size:12px;line-height:1.5;color:var(--faint);padding:4px 0 6px 11px}
 .leer{font-family:var(--body);font-size:13px;line-height:1.6;color:var(--ink2);margin:0 0 12px}
+/* El radar: candidatos que la sala aún no tiene */
+.radar{margin-top:30px;border-top:1px solid var(--rule2);padding-top:16px}
+.radar .sub{font-family:var(--mono);font-size:var(--fs-micro);color:var(--faint);margin:14px 0 4px;letter-spacing:.04em}
+.radar .libro .t{font-size:14px}
+.radar .nuevo{font-family:var(--mono);font-size:var(--fs-micro);color:var(--ox)}
+.hoja-radar{background:var(--card);border:1px solid var(--rule);padding:10px 12px;margin-bottom:8px;font-family:var(--body);font-size:13.5px;line-height:1.6;color:var(--ink2)}
+.hoja-radar .e{display:block;font-family:var(--mono);font-size:var(--fs-micro);color:var(--faint);margin-bottom:4px}
+code{font-family:var(--mono);font-size:.92em}
 /* Búsqueda */
 .caja{width:100%;font-family:var(--display);font-size:22px;padding:6px 2px;border:0;border-bottom:1px solid var(--rule2);background:none;color:var(--ink);outline:none}
 .caja:focus{border-bottom-color:var(--ink)}
@@ -128,7 +136,7 @@ const porForma = Object.entries(L.reduce((a, l) => (a[l.forma] = (a[l.forma] || 
 $("who").textContent = `consulta local · ${L.length} fuentes (${porForma}) · ${UNIDADES.toLocaleString("es")} unidades · índice en ${Math.round(performance.now() - t0)} ms`;
 document.title = S.sala + " · consulta";
 
-let consulta = null, activo = null, filtro = null, fichaActiva = null, citaActiva = null;
+let consulta = null, activo = null, filtro = null, fichaActiva = null, citaActiva = null, radarActivo = null;
 let scrollBusqueda = 0, sinUnidad = "";
 
 function textoCotejo(l) {
@@ -191,7 +199,44 @@ function pintarEstante() {
       });
     });
   }
-  $("estante").innerHTML = html;
+  $("estante").innerHTML = html + estanteRadar();
+}
+// El radar (sala.py): libros de la casa que nombran a la vez a varios autores del hilo y que la sala no tiene.
+// Se lee de sala-<sala>.md; aquí solo se enseña. Al pinchar uno, el lector muestra por qué salió.
+const fechaLocal = new Date();
+const HOY = [fechaLocal.getFullYear(), fechaLocal.getMonth() + 1, fechaLocal.getDate()].map(n => String(n).padStart(2, "0")).join("-");
+function estanteRadar() {
+  const R = S.radar;
+  if (!R) return "";
+  const boton = (g, i) => {
+    const c = R[g][i], on = radarActivo && radarActivo.g === g && radarActivo.i === i ? " on" : "";
+    const nuevo = c.desde === HOY ? ` · <span class="nuevo">nuevo hoy</span>` : c.desde ? ` · desde ${esc(c.desde)}` : "";
+    return `<button class="libro${on}" data-radar="${g}" data-i="${i}"><span class="t">${esc(c.titulo.replace(/\*/g, ""))}</span><span class="m">${esc(c.recuento.split(":")[0])}${nuevo}</span></button>`;
+  };
+  let html = `<div class="radar"><h2>El radar</h2><p class="clase-q">Libros de la casa que nombran a la vez a varios autores del hilo. Fuera de la sala hasta que los ratifiques.</p>`;
+  [["sin_ficha", "Sin ficha"], ["con_ficha", "Con ficha, fuera de la sala"]].forEach(([g, rot]) => {
+    if (!R[g].length) return;
+    html += `<p class="sub">${rot} (${R[g].length})</p>` + R[g].map((_, i) => boton(g, i)).join("");
+  });
+  return html + `</div>`;
+}
+const conCodigo = s => esc(s).replace(/`([^`]+)`/g, "<code>$1</code>");
+function pintarRadar() {
+  const R = S.radar, c = R[radarActivo.g][radarActivo.i], sin = radarActivo.g === "sin_ficha";
+  $("lector").innerHTML = `
+    <p class="lt">${esc(c.titulo.replace(/\*/g, ""))}</p>
+    <p class="lm">El radar · ${sin ? "sin ficha" : "con ficha, fuera de la sala"}${c.desde ? ` · en el radar desde ${esc(c.desde)}` : ""}</p>
+    <p class="leer">${esc(c.recuento)}</p>
+    ${c.avisos ? `<p class="vuelta">${conCodigo(c.avisos)}</p>` : ""}
+    ${c.hojas.length ? `<h2>Dónde coinciden más autores</h2>` + c.hojas.map(h => {
+        const ir = h.enlace ? ` · <a href="${esc(h.enlace)}" target="_blank" rel="noopener">abrir el PDF en esta página</a>` : "";
+        return `<div class="hoja-radar"><span class="e">${esc(h.hoja)} · ${esc(h.autores)}${ir}</span>${esc(h.pasaje)}</div>`;
+      }).join("")
+      + `<p class="vuelta">El recuento dice que los nombra; si conversa con ellos lo dice el pasaje. Una hoja de bibliografía o de agradecimientos no cuenta como conversación.</p>` : ""}
+    <p class="vuelta">${sin ? (c.pdf ? `<a href="${esc(c.pdf)}" target="_blank" rel="noopener">el PDF</a> · ` : "") + (c.capa ? `<a href="${esc(c.capa)}" target="_blank">capa de texto</a> · ` : "") + `<code>${esc(c.raw)}</code><br>Sin ficha: se hace por encargo, si decides que importa.`
+      : `Ficha: <code>02_wiki/fuentes/${esc(c.ficha)}.md</code><br>Entra en la sala si lo ratificas.`}</p>
+    <details><summary>Cómo se hizo</summary><p>${conCodigo(R.nota)}</p></details>`;
+  $("lector").scrollTop = 0;
 }
 function pintarResultados() {
   const r = $("resultados");
@@ -250,7 +295,7 @@ function pintarLector() {
   if (m) m.scrollIntoView({block: "center"});
 }
 function abrir(li, ui, cita = null) {
-  activo = {li, ui}; citaActiva = cita;
+  activo = {li, ui}; citaActiva = cita; radarActivo = null;
   if (fichaActiva !== null && fichaActiva !== li) { fichaActiva = li; sinUnidad = ""; pintarFicha(); }
   pintarEstante();
   // La búsqueda queda montada mientras se consulta la ficha: valor, filtro y scroll intactos.
@@ -277,6 +322,14 @@ $("caja").addEventListener("input", e => {
 $("estante").addEventListener("click", e => {
   const t = e.target.closest(".tramo");
   if (t) { const tr = L[+t.dataset.li].tramos[+t.dataset.t]; return abrir(+t.dataset.li, tr.ui, {cita: {texto: tr.ancla}, literal: true}); }
+  const r = e.target.closest("[data-radar]");
+  if (r) {
+    if (fichaActiva !== null) cerrarFicha();
+    activo = null;
+    radarActivo = {g: r.dataset.radar, i: +r.dataset.i};
+    pintarEstante(); pintarResultados(); pintarRadar();
+    return;
+  }
   const b = e.target.closest(".libro"); if (!b) return;
   const li = +b.dataset.li;
   if (consulta && consulta.porLibro.some(g => g.li === li)) { filtro = filtro === li ? null : li; const g = consulta.porLibro.find(g => g.li === li); abrir(li, [...g.hits].sort((a, b) => b.total - a.total)[0].ui); }
