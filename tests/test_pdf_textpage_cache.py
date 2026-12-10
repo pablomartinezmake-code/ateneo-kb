@@ -1,5 +1,7 @@
 """A single PDF layer must yield identical anchors, folios and diagnostics."""
 import subprocess
+import threading
+from collections import Counter
 
 import pymupdf
 import pytest
@@ -59,14 +61,21 @@ def test_detectors_with_and_without_raw_text(witness, monkeypatch):
     del direct["segundos"], cached["segundos"]
     assert cached == direct
 
+    # evaluar() runs the OCR calls in a thread pool, so the fake records the
+    # rendered PNGs in completion order: compare them as multisets.
     renders = []
+    lock = threading.Lock()
 
     def ocr(command, **kwargs):
-        renders.append(kwargs["input"])
+        with lock:
+            renders.append(kwargs["input"])
         return subprocess.CompletedProcess(command, 0, stdout=b"alpha beta gamma delta epsilon zeta")
 
     monkeypatch.setattr(capa_desfasada.subprocess, "run", ocr)
     pages = [1, 2, 3, 5, 7]
     direct = capa_desfasada.evaluar(witness, pages, "eng")
+    direct_renders = Counter(renders)
+    renders.clear()
     assert capa_desfasada.evaluar(witness, pages, "eng", texts) == direct
-    assert len(renders) == 10 and renders[:5] == renders[5:]
+    assert len(direct_renders) == len(pages)
+    assert Counter(renders) == direct_renders
