@@ -43,6 +43,7 @@ Desde otro script:
 
 from __future__ import annotations
 
+import functools
 import re
 import sys
 import unicodedata
@@ -56,19 +57,26 @@ VERSION = "2026-11-04.4"
 # números, signos y otros caracteres que no son equivalentes para esta sonda.
 _LIGADURAS = dict(zip("ﬀﬁﬂﬃﬄﬅﬆ", ("ff", "fi", "fl", "ffi", "ffl", "st", "st")))
 _RE_LIGADURAS = re.compile("[ﬀﬁﬂﬃﬄﬅﬆ]")
+_TABLA_LIGADURAS = str.maketrans(_LIGADURAS)
 
 
 def _expandir_ligaduras(texto: str) -> tuple[str, list[int] | None]:
-    """Devuelve la vista de búsqueda y el índice original de cada carácter."""
-    if not _RE_LIGADURAS.search(texto):
+    """Devuelve la vista de búsqueda y el índice original de cada carácter.
+
+    Rápido sin cambiar el resultado: `in` por cada ligadura descarta el caso común (sin ninguna) más deprisa que el
+    regex, y el índice se construye por tramos (range) entre ligaduras en vez de carácter a carácter. En un texto
+    largo (millones de caracteres, miles de ligaduras) el bucle por carácter costaba segundos por llamada."""
+    if not any(letra in texto for letra in _LIGADURAS):
         return texto, None
-    partes = []
-    indices = []
-    for i, letra in enumerate(texto):
-        parte = _LIGADURAS.get(letra, letra)
-        partes.append(parte)
-        indices.extend([i] * len(parte))
-    return "".join(partes), indices
+    indices: list[int] = []
+    previo = 0
+    for m in _RE_LIGADURAS.finditer(texto):
+        i = m.start()
+        indices.extend(range(previo, i))
+        indices.extend([i] * len(_LIGADURAS[m.group()]))
+        previo = i + 1
+    indices.extend(range(previo, len(texto)))
+    return texto.translate(_TABLA_LIGADURAS), indices
 
 # Palabras castellanas tan frecuentes que, si son el primer trozo, la pareja casi
 # nunca es un corte: 'su gestión', 'la mentable', 'de creto'. No se descartan —el
@@ -111,6 +119,8 @@ _GUION_BLANDO_Y_DESPUES = re.compile(_CORTE_BLANDO)
 # Los bordes del término: si un corte del maquetador lo une a otra letra, la palabra es otra.
 _LETRA_TRAS_GUION_BLANDO = re.compile(rf"{_CORTE_BLANDO}\w")
 _GUION_BLANDO_AL_FINAL = re.compile(rf"{_CORTE_BLANDO}\Z")
+_LETRA = re.compile(r"\w")
+_BLANCOS = re.compile(r"\s+")
 
 
 def _pegado_delante(texto: str, i: int) -> bool:
@@ -127,19 +137,24 @@ def _pegado_delante(texto: str, i: int) -> bool:
             k -= 1
     elif k != i:
         return False  # espacio sin salto: no es un corte
-    return k >= 2 and texto[k - 1] == _GUION_BLANDO and re.match(r"\w", texto[k - 2]) is not None
+    return k >= 2 and texto[k - 1] == _GUION_BLANDO and _LETRA.match(texto[k - 2]) is not None
+
+
+def _pieza(ch: str) -> str:
+    """Una letra del término: ella, o ella y su forma sin tilde."""
+    opciones = {ch, sin_tildes(ch)}
+    clase = "".join(sorted(opciones))
+    return f"[{re.escape(clase)}]" if len(clase) > 1 else re.escape(ch)
 
 
 def _letras(palabra: str) -> str:
     """Las letras de una palabra, separables por el espacio del OCR o por un guion blando."""
-    piezas = []
-    for ch in palabra:
-        opciones = {ch, sin_tildes(ch)}
-        clase = "".join(sorted(opciones))
-        piezas.append(f"[{re.escape(clase)}]" if len(clase) > 1 else re.escape(ch))
-    return _ENTRE_LETRAS.join(piezas)
+    return _ENTRE_LETRAS.join(_pieza(ch) for ch in palabra)
 
 
+# `patron()` está en caché: el radar lo llama miles de veces con los mismos pocos términos. El
+# resultado es un re.Pattern, inmutable; la caché no cambia nada salvo el tiempo.
+@functools.lru_cache(maxsize=512)
 def patron(termino: str, plural: str = r"(?:e?s)?") -> re.Pattern:
     """Un regex que admite espacios de OCR entre letra y letra del término.
 
@@ -162,6 +177,36 @@ def patron(termino: str, plural: str = r"(?:e?s)?") -> re.Pattern:
     return re.compile(rf"\b{cuerpo}\b", re.IGNORECASE)
 
 
+# El \b del principio, comprobado DESPUÉS de leer la primera letra, desde la posición siguiente: «\b en p» es «la
+# letra de p y la de p-1 no son las dos de palabra o las dos de no-palabra». Con la primera letra ya leída (c = p):
+#   c es de palabra y p-1 no lo es o no existe  ->  (?<=\w)(?<!\w\w)
+#   c no es de palabra y p-1 sí lo es           ->  (?<=\w\W)
+# Mismos hallazgos, en el mismo orden y con los mismos límites. Solo cambia el ritmo del barrido: un patrón que
+# empieza por aserción obliga al motor a probar el \b en cada carácter. En un tomo de
+# unos 760.000 caracteres: 31 ms con el \b delante, 22 con él detrás.
+_BORDE_TRAS_PRIMERA = r"(?:(?<=\w)(?<!\w\w)|(?<=\w\W))"
+
+
+@functools.lru_cache(maxsize=512)
+def _patron_barrido(termino: str, plural: str) -> re.Pattern:
+    """El regex que recorre el texto en hallazgos(): el de patron() con el \\b inicial movido tras la primera letra.
+
+    patron() no cambia: su texto lo usa también ripgrep (radar_comencion._prefiltro), que no admite lookbehind."""
+    rx = patron(termino, plural)
+    palabras = _RE_LIGADURAS.sub(lambda m: _LIGADURAS[m.group()], termino).split()
+    if not palabras:
+        return rx
+    primera = _pieza(palabras[0][0])
+    if not rx.pattern.startswith(r"\b" + primera):
+        return rx
+    return re.compile(primera + _BORDE_TRAS_PRIMERA + rx.pattern[2 + len(primera):], re.IGNORECASE)
+
+
+@functools.lru_cache(maxsize=512)
+def _patron_entero(palabra: str) -> re.Pattern:
+    return re.compile(rf"^{re.escape(palabra)}", re.IGNORECASE)
+
+
 def hallazgos(texto: str, termino: str, plural: str = r"(?:e?s)?") -> Iterator[Hallazgo]:
     """Cada aparición del término, entera o partida, con su grado de certeza."""
     original = texto
@@ -173,8 +218,8 @@ def hallazgos(texto: str, termino: str, plural: str = r"(?:e?s)?") -> Iterator[H
         fin = indices[m.end() - 1] + 1 if indices is not None else m.end()
         return Hallazgo(inicio, fin, original[inicio:fin], seguro, motivo)
 
-    rx = patron(termino, plural)
-    entero = re.compile(rf"^{re.escape(termino.split()[0])}", re.IGNORECASE)
+    rx = _patron_barrido(termino, plural)   # llama a patron(): un plural que no es regex falla aquí, como antes
+    entero = _patron_entero(termino.split()[0])
     huecos_propios = termino.count(" ")   # los espacios que el término ya lleva
     for m in rx.finditer(texto):
         bruto = m.group(0)
@@ -185,7 +230,7 @@ def hallazgos(texto: str, termino: str, plural: str = r"(?:e?s)?") -> Iterator[H
         # patrón se lo tragó esperando un plural que no vino y acabó en el salto.
         detras = (_LETRA_TRAS_GUION_BLANDO.match(texto, m.end())
                   or (_GUION_BLANDO_AL_FINAL.search(bruto)
-                      and re.match(r"\w", texto[m.end():m.end() + 1])))
+                      and _LETRA.match(texto[m.end():m.end() + 1])))
         delante = _pegado_delante(texto, m.start())
         if detras or delante:
             continue
@@ -194,14 +239,13 @@ def hallazgos(texto: str, termino: str, plural: str = r"(?:e?s)?") -> Iterator[H
         # ni aunque el primer trozo esté en FRECUENTES.
         if _GUION_BLANDO in bruto:
             limpio = _GUION_BLANDO_Y_DESPUES.sub("", bruto)
-            if len(re.findall(r"\s+", limpio)) <= huecos_propios:
+            if len(_BLANCOS.findall(limpio)) <= huecos_propios:
                 yield hallazgo(m, True, "guion blando")
                 continue
-        if len(re.findall(r"\s+", bruto)) <= huecos_propios:
+        if len(_BLANCOS.findall(bruto)) <= huecos_propios:
             # sólo los espacios del propio sintagma: nada que auditar
             yield hallazgo(m, True, "entera")
             continue
-        compacto = re.sub(r"\s+", "", bruto)
         antes = bruto.split()[0]
         # 'sugestión es': la palabra ya estaba completa antes del espacio
         if entero.match(antes) and len(antes) >= len(termino):

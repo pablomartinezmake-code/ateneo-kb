@@ -126,6 +126,8 @@ def lexico() -> dict[str, int]:
 _GUION_BLANDO_EN_PALABRA = re.compile(
     rf"(?<=[{_LETRA_MULTI}])\xad(?:[ \t]*\r?\n[ \t]*)?(?=[{_LETRA_MULTI}])"
 )
+_AD_SCAN = re.compile(r"\xad(?:[ \t]*\r?\n[ \t]*)?")
+_ES_LETRA_MULTI = re.compile(rf"[{_LETRA_MULTI}]").match
 
 PAREJA = re.compile(
     rf"([{_LETRA_MULTI}]{{2,}})(-?[ \t]*\n[ \t]*|-[ \t]+|[ \t]+)(?=([{_LETRA_MULTI}]{{2,}}))"
@@ -136,18 +138,22 @@ def cortes_de_texto(
     texto: str, usar_lexico: bool = True, min_union: int = MIN_UNION
 ) -> tuple[int, collections.Counter, dict[str, tuple[str, str]], collections.Counter]:
     """(nº de palabras, cortes por forma, un ejemplo de cada, cortes por tipo)."""
-    tokens = [t.lower() for t in PALABRA.findall(texto)]
+    tokens = list(map(str.lower, PALABRA.findall(texto)))
     propia = collections.Counter(tokens)
     lex = lexico() if usar_lexico else {}
 
     cortes: collections.Counter = collections.Counter()
     ejemplos: dict[str, tuple[str, str]] = {}
     tipos: collections.Counter = collections.Counter()
+    propia_get = propia.get
+    lex_get = lex.get
     for m in PAREJA.finditer(texto):
         a, sep, b = m.group(1).lower(), m.group(2), m.group(3).lower()
         union = a + b
         # ¿es palabra? por el léxico de la casa, o por el propio fichero
-        fuerza = max(propia.get(union, 0), min_union if lex.get(union, 0) >= MIN_LEXICO else 0)
+        fuerza = propia_get(union, 0)
+        if lex_get(union, 0) >= MIN_LEXICO and min_union > fuerza:
+            fuerza = min_union
         if fuerza < min_union:
             continue
         # y cada trozo ha de ser más raro que la unión (esto salva 'su gestión')
@@ -166,8 +172,22 @@ def medir(texto: str, usar_lexico: bool = True) -> dict[str, Any]:
     # literal: no hace falta que el léxico lo confirme, lo puso el maquetador.
     # Se cuenta aparte y se une antes de lo demás, para que «repre\u00adsen\u00adta\u00adtion»
     # no se cuente como cuatro palabras ni vuelva a salir como corte de OCR.
-    blandos = len(_GUION_BLANDO_EN_PALABRA.findall(limpio))
-    limpio = _GUION_BLANDO_EN_PALABRA.sub("", limpio).replace("\u00ad", "")
+    if "\u00ad" in limpio:
+        blandos = 0
+        n_limpio = len(limpio)
+        es_letra = _ES_LETRA_MULTI
+
+        def _repl_ad(m: re.Match[str]) -> str:
+            nonlocal blandos
+            a, b = m.start(), m.end()
+            if a > 0 and b < n_limpio and es_letra(limpio[a - 1]) and es_letra(limpio[b]):
+                blandos += 1
+                return ""
+            return m.group(0)[1:]
+
+        limpio = _AD_SCAN.sub(_repl_ad, limpio)
+    else:
+        blandos = 0
     palabras, cortes, ejemplos, tipos = cortes_de_texto(limpio, usar_lexico)
     total = sum(cortes.values()) + blandos
     por_mil = 1000.0 * total / palabras if palabras else 0.0

@@ -9,8 +9,12 @@ Uso:
 Se ejecuta automaticamente como pre-commit hook.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 import re
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -28,14 +32,94 @@ TITLE_RE = re.compile(r"^#\s+(.+)$", re.MULTILINE)
 STAGE_ORDER = {"raw": 0, "fuente": 1, "curado": 2, "output": 3}
 
 
-def frontmatter_block(text: str) -> str:
-    match = FRONTMATTER_RE.match(text)
-    return match.group(1) if match else ""
+def _read_utf8(path: str | Path) -> str:
+    with open(path, "rb") as f:
+        raw = f.read()
+    text = raw.decode("utf-8")
+    if "\r" in text:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return text
 
 
-def parse_frontmatter(text: str) -> dict:
-    """Minimal YAML-like parser for flat frontmatter fields."""
-    block = frontmatter_block(text)
+def _read_frontmatter_prefix(path: str) -> str | None:
+    """Fast check for frontmatter in 03_outputs: returns decoded text prefix up through
+    closing '---' (or full text if needed), or None if file does not start with '---'."""
+    with open(path, "rb") as f:
+        head = f.read(4096)
+        if not head.startswith(b"---"):
+            return None
+        # Ensure we have the closing frontmatter delimiter before decoding.
+        chunks = [head]
+        while b"\n---" not in head and b"\r---" not in head:
+            more = f.read(8192)
+            if not more:
+                break
+            chunks.append(more)
+            head = head[-4:] + more
+    raw = b"".join(chunks) if len(chunks) > 1 else chunks[0]
+    text = raw.decode("utf-8", errors="replace")
+    if "\r" in text:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return text
+
+
+def _find_output_candidates_with_fuentes(output_dir: Path) -> list[tuple[str, str, str]] | None:
+    """Use ripgrep to list only 03_outputs .md files containing 'fuentes:'. Returns None if rg unavailable."""
+    rg = shutil.which("rg")
+    if not rg:
+        return None
+    try:
+        res = subprocess.run(
+            [rg, "-a", "--no-ignore", "--hidden", "-l", "-F", "fuentes:", "-g", "*.md", str(output_dir)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except OSError:
+        return None
+    if res.returncode not in (0, 1):
+        return None
+    prefix = str(output_dir).rstrip("\\/")
+    plen = len(prefix) + 1
+    out = []
+    for line in res.stdout.splitlines():
+        if not line:
+            continue
+        sub_rel = line[plen:].replace("\\", "/")
+        name = sub_rel.rsplit("/", 1)[-1]
+        out.append((line, sub_rel, name[:-3]))
+    return out
+
+
+def _walk_md_rglob_order(root: Path, skip_root_index: bool = False):
+    """Yield (abs_path_str, rel_posix, stem) in the same depth-first scandir order as Path.rglob('*.md')."""
+    root_str = str(root)
+
+    def _recurse(dir_path: str, rel_prefix: str):
+        subdirs = []
+        try:
+            with os.scandir(dir_path) as it:
+                for entry in it:
+                    name = entry.name
+                    if entry.is_dir(follow_symlinks=False):
+                        if skip_root_index and not rel_prefix and name == "indices":
+                            continue
+                        subdirs.append((entry.path, f"{rel_prefix}{name}/"))
+                    elif name.endswith(".md"):
+                        if skip_root_index and not rel_prefix and name == "index.md":
+                            continue
+                        yield entry.path, f"{rel_prefix}{name}", name[:-3]
+        except OSError:
+            return
+        for sub_path, sub_rel in subdirs:
+            yield from _recurse(sub_path, sub_rel)
+
+    yield from _recurse(root_str, "")
+
+
+def _parse_frontmatter_block(block: str) -> dict:
+    """Minimal YAML-like parser for flat frontmatter fields from an extracted block."""
     if not block:
         return {}
 
@@ -51,13 +135,34 @@ def parse_frontmatter(text: str) -> dict:
     return meta
 
 
+def frontmatter_block(text: str) -> str:
+    match = FRONTMATTER_RE.match(text)
+    return match.group(1) if match else ""
+
+
+def parse_frontmatter(text: str) -> dict:
+    """Minimal YAML-like parser for flat frontmatter fields."""
+    return _parse_frontmatter_block(frontmatter_block(text))
+
+
 def extract_wikilinks(text: str) -> list[str]:
     return WIKILINK_RE.findall(text)
 
 
-def extract_title(text: str, fallback: str) -> str:
-    body = FRONTMATTER_RE.sub("", text, count=1).lstrip()
-    match = TITLE_RE.search(body)
+def extract_title(text: str, fallback: str, body_start: int | None = None) -> str:
+    if body_start is None:
+        fm = FRONTMATTER_RE.match(text)
+        body_start = fm.end() if fm else 0
+    # Match behavior of FRONTMATTER_RE.sub("", text, count=1).lstrip() + TITLE_RE.search(body)
+    n = len(text)
+    pos = body_start
+    while pos < n and text[pos].isspace():
+        pos += 1
+    if pos < n and text[pos] == "#":
+        m = TITLE_RE.match(text, pos)
+        if m:
+            return m.group(1).strip()
+    match = TITLE_RE.search(text, pos)
     return match.group(1).strip() if match else fallback
 
 
@@ -83,10 +188,9 @@ def load_validity_baseline() -> dict:
     return payload.get("notes", {})
 
 
-def extract_source_refs(text: str) -> list[str]:
+def _extract_source_refs_block(block: str) -> list[str]:
     """Extracts the refs listed under frontmatter `fuentes:` preserving order."""
-    block = frontmatter_block(text)
-    if not block:
+    if not block or "fuentes:" not in block:
         return []
 
     refs = []
@@ -139,18 +243,21 @@ def extract_source_refs(text: str) -> list[str]:
     return refs
 
 
+def extract_source_refs(text: str) -> list[str]:
+    """Extracts the refs listed under frontmatter `fuentes:` preserving order."""
+    return _extract_source_refs_block(frontmatter_block(text))
+
+
 def stage_for_wiki_rel(rel: str) -> str:
-    parts = Path(rel).parts
-    folder = parts[0]
-    if folder == "01_raw" and len(parts) > 1 and parts[1] == "reference-links":
+    if rel.startswith("01_raw/reference-links/"):
         return "raw"
-    if folder == "fuentes":
+    if rel.startswith("fuentes/"):
         return "fuente"
     return "curado"
 
 
 def output_kind(rel: str) -> str:
-    parts = Path(rel).parts
+    parts = rel.split("/")
     return parts[1] if len(parts) > 1 else "output"
 
 
@@ -192,15 +299,15 @@ def build_lineage(all_files: dict, note_cache: dict) -> dict:
         lineage_edges[key] = lineage_edges.get(key, 0) + 1
 
     for stem in all_files:
-        ensure_node(stem, node_payload(stem, all_files[stem][0], note_cache[stem]))
+        if stem not in lineage_nodes:
+            lineage_nodes[stem] = node_payload(stem, all_files[stem][0], note_cache[stem])
         stage = lineage_nodes[stem]["stage"]
 
         for ref in note_cache[stem]["source_refs"]:
             if ref.startswith("01_raw/"):
                 raw_id = f"raw:{ref}"
-                ensure_node(
-                    raw_id,
-                    {
+                if raw_id not in lineage_nodes:
+                    lineage_nodes[raw_id] = {
                         "id": raw_id,
                         "label": Path(ref).stem,
                         "kind": "raw",
@@ -209,8 +316,7 @@ def build_lineage(all_files: dict, note_cache: dict) -> dict:
                         "tipo": "raw",
                         "confianza": "",
                         "estado": "inmutable",
-                    },
-                )
+                    }
                 add_edge(raw_id, stem, "ingest")
                 continue
 
@@ -218,62 +324,81 @@ def build_lineage(all_files: dict, note_cache: dict) -> dict:
             if target not in all_files or target == stem:
                 continue
 
-            ensure_node(target, node_payload(target, all_files[target][0], note_cache[target]))
+            if target not in lineage_nodes:
+                lineage_nodes[target] = node_payload(target, all_files[target][0], note_cache[target])
             source_tipo = note_cache[target]["meta"].get("tipo", "")
             relation = "promote" if source_tipo == "fuente" and stage != "fuente" else "derive"
             add_edge(target, stem, relation)
 
-    for md in OUTPUT_DIR.rglob("*.md"):
-        rel = md.relative_to(REPO_ROOT).as_posix()
-        text = md.read_text(encoding="utf-8")
-        source_refs = extract_source_refs(text)
+    output_entries = _find_output_candidates_with_fuentes(OUTPUT_DIR)
+    if output_entries is None:
+        output_entries = list(_walk_md_rglob_order(OUTPUT_DIR))
+
+    def _scan_output(entry):
+        md_path, sub_rel, md_stem = entry
+        prefix = _read_frontmatter_prefix(md_path)
+        if prefix is None:
+            return None
+        fm_match = FRONTMATTER_RE.match(prefix)
+        if not fm_match:
+            return None
+        block = fm_match.group(1)
+        source_refs = _extract_source_refs_block(block)
         if not source_refs:
-            continue
+            return None
+        text = _read_utf8(md_path)
+        return md_path, sub_rel, md_stem, block, fm_match.end(), source_refs, text
 
-        meta = parse_frontmatter(text)
-        output_id = f"output:{rel}"
-        ensure_node(
-            output_id,
-            {
-                "id": output_id,
-                "label": extract_title(text, md.stem.replace("-", " ")),
-                "kind": "output",
-                "stage": "output",
-                "path": rel,
-                "tipo": meta.get("tipo", output_kind(rel)),
-                "confianza": meta.get("confianza", ""),
-                "estado": meta.get("estado", ""),
-                "vigencia": meta.get("vigencia", ""),
-                "ultima_verificacion": meta.get("ultima_verificacion", ""),
-                "superado_por": extract_note_target(meta.get("superado_por", "")),
-            },
-        )
-
-        for ref in source_refs:
-            if ref.startswith("01_raw/"):
-                raw_id = f"raw:{ref}"
-                ensure_node(
-                    raw_id,
-                    {
-                        "id": raw_id,
-                        "label": Path(ref).stem,
-                        "kind": "raw",
-                        "stage": "raw",
-                        "path": ref,
-                        "tipo": "raw",
-                        "confianza": "",
-                        "estado": "inmutable",
-                    },
-                )
-                add_edge(raw_id, output_id, "cite")
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        scanned_outputs = pool.map(_scan_output, output_entries, chunksize=32)
+        for item in scanned_outputs:
+            if item is None:
                 continue
+            md_path, sub_rel, md_stem, block, fm_end, source_refs, text = item
+            rel = f"03_outputs/{sub_rel}"
+            meta = _parse_frontmatter_block(block)
+            output_id = f"output:{rel}"
+            ensure_node(
+                output_id,
+                {
+                    "id": output_id,
+                    "label": extract_title(text, md_stem.replace("-", " "), fm_end),
+                    "kind": "output",
+                    "stage": "output",
+                    "path": rel,
+                    "tipo": meta.get("tipo", output_kind(rel)),
+                    "confianza": meta.get("confianza", ""),
+                    "estado": meta.get("estado", ""),
+                    "vigencia": meta.get("vigencia", ""),
+                    "ultima_verificacion": meta.get("ultima_verificacion", ""),
+                    "superado_por": extract_note_target(meta.get("superado_por", "")),
+                },
+            )
 
-            target = ref.split("/")[-1]
-            if target not in all_files:
-                continue
+            for ref in source_refs:
+                if ref.startswith("01_raw/"):
+                    raw_id = f"raw:{ref}"
+                    if raw_id not in lineage_nodes:
+                        lineage_nodes[raw_id] = {
+                            "id": raw_id,
+                            "label": Path(ref).stem,
+                            "kind": "raw",
+                            "stage": "raw",
+                            "path": ref,
+                            "tipo": "raw",
+                            "confianza": "",
+                            "estado": "inmutable",
+                        }
+                    add_edge(raw_id, output_id, "cite")
+                    continue
 
-            ensure_node(target, node_payload(target, all_files[target][0], note_cache[target]))
-            add_edge(target, output_id, "publish")
+                target = ref.split("/")[-1]
+                if target not in all_files:
+                    continue
+
+                if target not in lineage_nodes:
+                    lineage_nodes[target] = node_payload(target, all_files[target][0], note_cache[target])
+                add_edge(target, output_id, "publish")
 
     connected = set()
     for source, target, _relation in lineage_edges:
@@ -327,29 +452,35 @@ def build_graph() -> tuple[dict, list[str]]:
     baseline = load_validity_baseline()
 
     all_files = {}
+    abs_paths = {}
     note_cache = {}
 
-    for md in WIKI_DIR.rglob("*.md"):
-        rel = md.relative_to(WIKI_DIR).as_posix()
-        if rel == "index.md" or rel.startswith("indices/"):
-            continue
-        all_files.setdefault(md.stem, []).append(rel)
+    for abs_p, rel, stem in _walk_md_rglob_order(WIKI_DIR, skip_root_index=True):
+        all_files.setdefault(stem, []).append(rel)
+        abs_paths[rel] = abs_p
 
     if RAW_REFERENCE_DIR.exists():
-        for md in RAW_REFERENCE_DIR.rglob("*.md"):
-            rel = md.relative_to(REPO_ROOT).as_posix()
-            all_files.setdefault(md.stem, []).append(rel)
+        for abs_p, sub_rel, stem in _walk_md_rglob_order(RAW_REFERENCE_DIR):
+            rel = f"01_raw/reference-links/{sub_rel}"
+            all_files.setdefault(stem, []).append(rel)
+            abs_paths[rel] = abs_p
+
+    rel_list = list(abs_paths.keys())
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        texts_by_rel = dict(zip(rel_list, pool.map(_read_utf8, (abs_paths[r] for r in rel_list), chunksize=32)))
 
     for stem, rels in all_files.items():
         all_links = []
 
         for index, rel in enumerate(rels):
-            md_path = note_abs_path(rel)
-            text = md_path.read_text(encoding="utf-8")
-            all_links.extend(extract_wikilinks(text))
+            text = texts_by_rel[rel]
+            if "[[" in text:
+                all_links.extend(extract_wikilinks(text))
 
             if index == 0:
-                meta = parse_frontmatter(text)
+                fm_match = FRONTMATTER_RE.match(text)
+                block = fm_match.group(1) if fm_match else ""
+                meta = _parse_frontmatter_block(block)
                 note_baseline = baseline.get(stem, {})
                 if note_baseline:
                     meta = {
@@ -359,8 +490,8 @@ def build_graph() -> tuple[dict, list[str]]:
                 primary_rel = rel
                 note_cache[stem] = {
                     "meta": meta,
-                    "title": extract_title(text, stem.replace("-", " ")),
-                    "source_refs": extract_source_refs(text),
+                    "title": extract_title(text, stem.replace("-", " "), fm_match.end() if fm_match else 0),
+                    "source_refs": _extract_source_refs_block(block),
                 }
 
         node = node_payload(stem, primary_rel, note_cache[stem])
@@ -417,15 +548,7 @@ def build_graph() -> tuple[dict, list[str]]:
 
     required = {"tipo", "dominio", "estado", "confianza", "actualizado"}
     for stem in nodes:
-        md_path = note_abs_path(all_files[stem][0])
-        text = md_path.read_text(encoding="utf-8")
-        meta = parse_frontmatter(text)
-        note_baseline = baseline.get(stem, {})
-        if note_baseline:
-            meta = {
-                **note_baseline,
-                **meta,
-            }
+        meta = note_cache[stem]["meta"]
         missing = required - set(meta.keys())
         if missing:
             warnings.append(

@@ -34,7 +34,10 @@ from __future__ import annotations
 
 import argparse
 import collections
+from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
+import functools
+import os
 import re
 import subprocess
 import sys
@@ -49,10 +52,18 @@ RAW_ROOT = REPO_ROOT / "01_raw"
 FUENTES = REPO_ROOT / "02_wiki" / "fuentes"
 
 FORMAS = ("libro", "capitulo", "articulo", "prensa", "web", "audiovisual", "informe", "tesis", "inedito", "otro")
-RUTA_RAW = re.compile(r"(?:\.\./)*(01_raw/[^\r\n'\"\]|)>]+)")
+RUTA_RAW = re.compile(r"(01_raw/[^\r\n'\"\]|)>]+)")
 WIKILINK = re.compile(r"\[\[([^\]|#]+)")
 TITULO_CURSIVA = re.compile(r"\*([^*\s][^*]{3,}?)\*")
 TITULO_COMILLAS = re.compile(r"[\"“«]([^\"”»]{4,})[\"”»]")
+_RE_ES_FUENTE = re.compile(r"^tipo:\s*fuente\s*$", re.M)
+_RE_CITA_HDR = re.compile(r"^## Cita[^\n]*\n+\s*(?:>\s*)?(.+)", re.M)
+_RE_NO_ALNUM = re.compile(r"[^a-z0-9]+")
+
+
+@functools.lru_cache(maxsize=32)
+def _re_campo(nombre: str) -> re.Pattern[str]:
+    return re.compile(rf"^{nombre}:[ \t]*(.*?)\s*$", re.M)
 
 
 @dataclass
@@ -74,21 +85,25 @@ def partir(t: str) -> tuple[str, str]:
 
 
 def es_fuente(fm: str) -> bool:
-    return re.search(r"^tipo:\s*fuente\s*$", fm, re.M) is not None
+    return _RE_ES_FUENTE.search(fm) is not None
 
 
 def campo(fm: str, nombre: str) -> str:
-    m = re.search(rf"^{nombre}:[ \t]*(.*?)\s*$", fm, re.M)
+    m = _re_campo(nombre).search(fm)
     return m.group(1).strip().strip("'\"") if m else ""
 
 
 def rutas_raw(texto: str, raiz: Path) -> list[Path]:
     """Rutas a 01_raw dentro de prosa o enlaces markdown (se cortan en paréntesis)."""
+    if "01_raw/" not in texto:
+        return []
     return [raiz / m.group(1).strip().rstrip(".,;") for m in RUTA_RAW.finditer(texto)]
 
 
 def rutas_frontmatter(fm: str, raiz: Path) -> list[Path]:
     """En el frontmatter la ruta ocupa el resto de la línea: los PDF llevan paréntesis en el nombre."""
+    if "01_raw/" not in fm:
+        return []
     rutas = []
     for linea in fm.splitlines():
         i = linea.find("01_raw/")
@@ -97,12 +112,23 @@ def rutas_frontmatter(fm: str, raiz: Path) -> list[Path]:
     return rutas
 
 
-def estado_texto(fm: str, raiz: Path, md_por_slug: dict[str, Path]) -> str:
+def _is_file_cached(p: Path, cache: dict[str, bool] | None) -> bool:
+    if cache is None:
+        return p.is_file()
+    key = str(p)
+    res = cache.get(key)
+    if res is None:
+        res = os.path.isfile(key)
+        cache[key] = res
+    return res
+
+
+def estado_texto(fm: str, raiz: Path, md_por_slug: dict[str, Path], _isfile_cache: dict[str, bool] | None = None) -> str:
     rutas = rutas_frontmatter(fm, raiz)
-    enlazados = [md_por_slug[w.strip()] for w in WIKILINK.findall(fm) if w.strip() in md_por_slug]
-    if enlazados or any(p.suffix == ".md" and p.is_file() and "reference-links" not in p.parts for p in rutas):
+    enlazados = [md_por_slug[w.strip()] for w in WIKILINK.findall(fm) if w.strip() in md_por_slug] if "[[" in fm else []
+    if enlazados or any(p.suffix == ".md" and "reference-links" not in p.parts and _is_file_cached(p, _isfile_cache) for p in rutas):
         return "texto"
-    if any(p.is_file() and "reference-links" not in p.parts for p in rutas):
+    if any("reference-links" not in p.parts and _is_file_cached(p, _isfile_cache) for p in rutas):
         return "solo original"
     if rutas and all("reference-links" in p.parts for p in rutas):
         return "solo rastro"
@@ -114,7 +140,7 @@ def estado_texto(fm: str, raiz: Path, md_por_slug: dict[str, Path]) -> str:
 def normalizar(titulo: str) -> str:
     t = unicodedata.normalize("NFD", titulo.lower())
     t = "".join(c for c in t if unicodedata.category(c) != "Mn")
-    return re.sub(r"[^a-z0-9]+", " ", t).strip()
+    return _RE_NO_ALNUM.sub(" ", t).strip()
 
 
 def titulo_de(cita: str) -> str:
@@ -127,36 +153,80 @@ def titulo_de(cita: str) -> str:
     return cursiva.group(1) if cursiva else ""
 
 
-def leer(p: Path, raiz: Path, md_por_slug: dict[str, Path]) -> Ficha | None:
+def leer(p: Path, raiz: Path, md_por_slug: dict[str, Path], _isfile_cache: dict[str, bool] | None = None) -> Ficha | None:
     t = p.read_bytes().decode("utf-8", errors="replace")
     fm, cuerpo = partir(t)
     if not es_fuente(fm):
         return None
-    cita = re.search(r"^## Cita[^\n]*\n+\s*(?:>\s*)?(.+)", cuerpo, re.M)
-    cuerpo_md = [q for q in rutas_raw(cuerpo, raiz)
-                 if q.suffix == ".md" and q.is_file() and "reference-links" not in q.parts]
-    texto = estado_texto(fm, raiz, md_por_slug)
+    cita = _RE_CITA_HDR.search(cuerpo)
+    raws_cuerpo_existentes = [q for q in rutas_raw(cuerpo, raiz) if _is_file_cached(q, _isfile_cache)]
+    cuerpo_md = [q for q in raws_cuerpo_existentes
+                 if q.suffix == ".md" and "reference-links" not in q.parts]
+    texto = estado_texto(fm, raiz, md_por_slug, _isfile_cache)
     if texto in ("sin ruta", "ruta rota", "solo rastro") and cuerpo_md:
         texto = "texto en el cuerpo"
+    cita_str = cita.group(1) if cita else ""
     return Ficha(
         slug=p.stem,
         forma=campo(fm, "forma"),
         texto=texto,
         superada=bool(campo(fm, "superado_por")),
-        titulo=normalizar(titulo_de(cita.group(1))) if cita else "",
-        rutas_cuerpo=[q.relative_to(raiz).as_posix() for q in rutas_raw(cuerpo, raiz) if q.is_file()],
-        tomo=tomo_de(cita.group(1)) if cita else None,
+        titulo=normalizar(titulo_de(cita_str)) if cita_str else "",
+        rutas_cuerpo=[q.relative_to(raiz).as_posix() for q in raws_cuerpo_existentes],
+        tomo=tomo_de(cita_str) if cita_str else None,
     )
 
 
 def indice_raw(raiz: Path) -> dict[str, Path]:
     raw = raiz / "01_raw"
-    return {q.stem: q for q in raw.rglob("*.md") if "reference-links" not in q.relative_to(raw).parts}
+    if not raw.is_dir():
+        return {}
+    out: dict[str, Path] = {}
+    for dirpath, dirnames, filenames in os.walk(raw):
+        dirnames[:] = [d for d in dirnames if d != "reference-links"]
+        for name in filenames:
+            if name.endswith(".md"):
+                out[name[:-3]] = Path(dirpath, name)
+    return out
 
 
 def censar(raiz: Path = REPO_ROOT) -> list[Ficha]:
     md = indice_raw(raiz)
-    fichas = (leer(p, raiz, md) for p in sorted((raiz / "02_wiki" / "fuentes").glob("*.md")))
+    isfile_cache: dict[str, bool] = {str(p): True for p in md.values()}
+    fuentes_dir = raiz / "02_wiki" / "fuentes"
+    if not fuentes_dir.is_dir():
+        return []
+    entries = sorted(
+        (Path(e.path) for e in os.scandir(fuentes_dir) if e.name.endswith(".md")),
+        key=lambda p: p.name,
+    )
+    if len(entries) >= 32:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            raw_texts = list(pool.map(lambda p: p.read_bytes().decode("utf-8", errors="replace"), entries, chunksize=32))
+        fichas = []
+        for p, t in zip(entries, raw_texts):
+            fm, cuerpo = partir(t)
+            if not es_fuente(fm):
+                continue
+            cita = _RE_CITA_HDR.search(cuerpo)
+            raws_cuerpo_existentes = [q for q in rutas_raw(cuerpo, raiz) if _is_file_cached(q, isfile_cache)]
+            cuerpo_md = [q for q in raws_cuerpo_existentes
+                         if q.suffix == ".md" and "reference-links" not in q.parts]
+            texto = estado_texto(fm, raiz, md, isfile_cache)
+            if texto in ("sin ruta", "ruta rota", "solo rastro") and cuerpo_md:
+                texto = "texto en el cuerpo"
+            cita_str = cita.group(1) if cita else ""
+            fichas.append(Ficha(
+                slug=p.stem,
+                forma=campo(fm, "forma"),
+                texto=texto,
+                superada=bool(campo(fm, "superado_por")),
+                titulo=normalizar(titulo_de(cita_str)) if cita_str else "",
+                rutas_cuerpo=[q.relative_to(raiz).as_posix() for q in raws_cuerpo_existentes],
+                tomo=tomo_de(cita_str) if cita_str else None,
+            ))
+        return fichas
+    fichas = (leer(p, raiz, md, isfile_cache) for p in entries)
     return [f for f in fichas if f is not None]
 
 
@@ -181,22 +251,33 @@ def tomo_de(cita: str) -> int | None:
 
 def mismo_titulo(a: str, b: str) -> bool:
     """Igual, o uno empieza por el otro y el corto tiene al menos tres palabras (título sin subtítulo)."""
-    corto, largo = sorted((a, b), key=len)
-    return a == b or (largo.startswith(corto + " ") and len(corto.split()) >= 3)
+    if a == b:
+        return True
+    corto, largo = (a, b) if len(a) <= len(b) else (b, a)
+    return largo.startswith(corto + " ") and len(corto.split()) >= 3
 
 
 def duplicados(fichas: list[Ficha]) -> list[list[Ficha]]:
     grupos: list[list[Ficha]] = []
+    buckets: dict[tuple, list[list[Ficha]]] = {}
     for f in fichas:
         # los inéditos son versiones de un mismo borrador a propósito (puntero estable + una ficha por versión)
         if not f.titulo or f.superada or f.forma == "inedito":
             continue
-        for g in grupos:
-            if g[0].forma == f.forma and g[0].tomo == f.tomo and mismo_titulo(g[0].titulo, f.titulo):
+        palabras = f.titulo.split()
+        if len(palabras) >= 3:
+            key = ("p3", f.forma, f.tomo, palabras[0], palabras[1], palabras[2])
+        else:
+            key = ("eq", f.forma, f.tomo, f.titulo)
+        candidatos = buckets.setdefault(key, [])
+        for g in candidatos:
+            if mismo_titulo(g[0].titulo, f.titulo):
                 g.append(f)
                 break
         else:
-            grupos.append([f])
+            nuevo = [f]
+            grupos.append(nuevo)
+            candidatos.append(nuevo)
     return [g for g in grupos if len(g) > 1]
 
 

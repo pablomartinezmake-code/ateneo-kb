@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import itertools
 import json
 import os
 import re
@@ -28,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -47,13 +49,18 @@ _INDICE = re.compile(
     r"[íi]ndice\s+(?:onom[áa]stico|de\s+nombres|de\s+autores|anal[íi]tico|alfab[ée]tico))\s*$", re.IGNORECASE)
 # Una llamada de nota pegada al apellido («Foucault7»): se separa antes de buscar para que el límite de palabra la vea.
 _LLAMADA_PEGADA = re.compile(r"(?<=[^\W\d_])(?=\d)")
+# Lo mismo, leído desde la cifra: «una cifra con letra delante» pasa a «espacio + cifra». Una cifra no es letra, así
+# que dos inserciones nunca se pisan y el texto resultante es idéntico; pero el patrón empieza por \d y el motor
+# salta de cifra en cifra en vez de probar dos miradas en cada carácter de la ventana.
+_CIFRA_TRAS_LETRA = re.compile(r"(\d)(?<=[^\W\d_]\d)")
 _SEGUROS = {"entera", "guion blando"}
+_BLANCO_O_GUION_BLANDO = re.compile(r"[\s\xad]")
 VENTANA = 200  # bytes a cada lado de la aparición que juzga juzgar_en
 _MARCA_PAGINA = re.compile(r"^\s*(?:<!--\s*(?:pdf_)?page:\s*[^\s|>]+(?:[ \t]*\|[^>]+)?\s*-->|##\s+(?:Página PDF|PDF page)\s+\d+\b)")
 
 
 def _separar_llamadas(texto: str) -> str:
-    return _LLAMADA_PEGADA.sub(" ", texto)
+    return _CIFRA_TRAS_LETRA.sub(r" \1", texto)
 
 
 def _validos(texto: str, variantes: list[str]) -> dict[int, bool]:
@@ -65,7 +72,7 @@ def _validos(texto: str, variantes: list[str]) -> dict[int, bool]:
         for h in B.hallazgos(texto, variante, plural="s?"):
             if h.inicio in vistos:
                 continue
-            compacto = re.sub(r"[\s\xad]", "", h.forma)
+            compacto = _BLANCO_O_GUION_BLANDO.sub("", h.forma)
             if not compacto[:1].isupper():
                 continue
             vistos[h.inicio] = h.seguro and h.motivo in _SEGUROS
@@ -93,25 +100,45 @@ def juzgar_en(datos: bytes, b: int, variantes: list[str]) -> bool | None:
 
 
 def contar_literal(texto: str, variantes: list[str]) -> int:
-    """La búsqueda ingenua, para el canario: la variante tal cual, no seguida de letra."""
-    return sum(len(re.findall(rf"(?<!\w){re.escape(v)}s?(?![^\W\d_])", texto)) for v in variantes)
+    """La búsqueda ingenua, para el canario: la variante tal cual, no seguida de letra.
+
+    Es `(?<!\\w)V s?(?![^\\W\\d_])` con la mirada atrás puesta DESPUÉS de la variante, `V(?<!\\w V)`: como V ya está
+    leída, «\\w y luego V» terminando ahí solo puede fallar por el carácter de antes, igual que el original. Mismas
+    apariciones; pero un patrón que empieza por la letra deja al motor saltar de candidata en candidata en vez de
+    probar la mirada atrás en cada carácter. En una biblioteca grande el canario pasó de ocupar casi todo el tiempo
+    del radar a unos segundos. (Comprobar antes `v in texto` no ahorra: cuesta lo mismo que este barrido.)"""
+    total = 0
+    for v in variantes:
+        e = re.escape(v)
+        total += len(re.findall(rf"{e}(?<!\w{e})s?(?![^\W\d_])", texto))
+    return total
 
 
 def partir(texto: str) -> tuple[str, str, str]:
     """(cuerpo y notas, cola, motivo del corte)."""
+    lineas, corte, motivo = _partir_lineas(texto)
+    if corte is None:
+        return texto, "", motivo
+    return "".join(lineas[:corte]), "".join(lineas[corte:]), motivo
+
+
+def _partir_lineas(texto: str) -> tuple[list[str], int | None, str]:
+    """Lo que decide partir(): las líneas, la primera de la cola (None si no hay corte) y el motivo. El radar solo
+    necesita la cola para saber el byte del corte; así no pega el cuerpo entero de cada libro para medirlo."""
     lineas = texto.splitlines(keepends=True)
     n = len(lineas)
     umbral = int(n * UMBRAL_COLA)
-    bib = [i for i, l in enumerate(lineas) if _BIB.match(l)]
+    # Las mismas pruebas, línea a línea, pero el bucle lo lleva C (map + compress) y no el intérprete.
+    bib = list(itertools.compress(range(n), map(_BIB.match, lineas)))
     # Manual con referencias por capítulo: encabezados repartidos por el libro, no apiñados al final. Contar todos
     # confundía la cornisa «Bibliography» repetida en cada hoja de una bibliografía final.
     por_capitulo = sum(1 for i in bib if n * MARGEN_INICIO <= i < umbral) >= 2
     corte_bib = None if por_capitulo else next((i for i in bib if i >= umbral), None)
-    corte_ind = next((i for i in range(umbral, n) if _INDICE.match(lineas[i])), None)
+    corte_ind = next(itertools.compress(itertools.count(umbral),
+                                        map(_INDICE.match, itertools.islice(lineas, umbral, None))), None)
     cortes = [c for c in (corte_bib, corte_ind) if c is not None]
     if not cortes:
-        motivo = "sin corte" + (" (bibliografías por capítulo)" if por_capitulo else "")
-        return texto, "", motivo
+        return lineas, None, "sin corte" + (" (bibliografías por capítulo)" if por_capitulo else "")
     corte = min(cortes)
     # Si el raw tiene hojas, se corta al principio de la hoja del encabezado: la capa puede poner el título al pie
     # de la hoja donde empieza la bibliografía.
@@ -120,7 +147,7 @@ def partir(texto: str) -> tuple[str, str, str]:
     motivo = f"cola desde la línea {corte + 1} de {n}: «{lineas[corte].strip()}»"
     if por_capitulo:
         motivo += " (bibliografías por capítulo: solo se corta el índice)"
-    return "".join(lineas[:corte]), "".join(lineas[corte:]), motivo
+    return lineas, corte, motivo
 
 
 @dataclass
@@ -281,14 +308,21 @@ def radar_memorizado(raiz: Path, autores: dict[str, list[str]], memoria: Path) -
 
 
 def radar(raiz: Path | list[Path], autores: dict[str, list[str]]) -> list[Fila]:
-    por_autor = {nombre: apariciones(raiz, variantes) for nombre, variantes in autores.items()}
+    # Un ripgrep por autor, a la vez: cada proceso es independiente y el resultado se recoge en el orden de `autores`
+    # (si uno falla, el error que sale es el del primero que falla en ese orden, como en el bucle de antes).
+    with ThreadPoolExecutor(max_workers=max(1, min(len(autores), 8))) as pool:
+        por_autor = dict(zip(autores, pool.map(lambda variantes: apariciones(raiz, variantes), autores.values())))
     rutas = sorted({r for ap in por_autor.values() for r in ap if en_el_radar(r)})
     filas = []
     for ruta in rutas:
         datos = ruta.read_bytes()
         texto = datos.decode("utf-8", "surrogateescape")   # sin traducir los saltos CRLF: los bytes tienen que casar
-        cuerpo, _, motivo = partir(texto)
-        corte = len(cuerpo.encode("utf-8", "surrogateescape"))
+        lineas, linea_corte, motivo = _partir_lineas(texto)
+        # El byte del corte, contado desde el final: `texto` vuelve a ser `datos` byte a byte al codificarlo con
+        # surrogateescape, así que cuerpo = datos menos la cola, y la cola es la parte corta (o no hay).
+        corte = len(datos) if linea_corte is None else \
+            len(datos) - len("".join(lineas[linea_corte:]).encode("utf-8", "surrogateescape"))
+        del lineas
         fila = Fila(ruta=ruta, motivo=motivo)
         for nombre, variantes in autores.items():
             s_c = s_f = dudosos = 0

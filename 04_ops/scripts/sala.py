@@ -1,5 +1,6 @@
 """Genera el índice Markdown de una sala temática, por listas o por programa."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -12,6 +13,7 @@ from itertools import accumulate
 from pathlib import Path
 
 KB = Path(__file__).resolve().parents[2]
+_DEFAULT_KB = KB  # the new caches below only run against the real KB, never against a monkeypatched one
 sys.path.insert(0, str(KB))
 import palabras_partidas  # noqa: E402
 
@@ -20,6 +22,11 @@ RAW = KB / "01_raw"
 CACHE = KB / "tmp" / "cache-salas.json"  # Cache of raw text measurements.
 MEMORIA = {}
 LIGADURAS = str.maketrans(dict(zip("ﬀﬁﬂﬃﬄﬅﬆ", ("ff", "fi", "fl", "ffi", "ffl", "st", "st"))))
+_RE_FM = re.compile(r"---\n(.*?)\n---", re.S)
+_RE_FM_KEY = re.compile(r"^\w[\w_]*:")
+_RE_TITULO = re.compile(r"^# (.+)$", re.M)
+_RE_WS = re.compile(r"\s+")
+_RE_PAGINA = re.compile(r"<!-- (pdf_)?page: \d+ -->")
 
 
 def nombre_sala(valor: str) -> str:
@@ -29,10 +36,10 @@ def nombre_sala(valor: str) -> str:
 
 
 def frontmatter(texto: str) -> dict:
-    m = re.match(r"---\n(.*?)\n---", texto, re.S)
+    m = _RE_FM.match(texto)
     campos, clave = {}, None
     for linea in (m.group(1).splitlines() if m else []):
-        if re.match(r"^\w[\w_]*:", linea):
+        if _RE_FM_KEY.match(linea):
             clave, _, valor = linea.partition(":")
             campos[clave] = valor.strip()
         elif clave and linea.strip().startswith("- "):
@@ -41,7 +48,7 @@ def frontmatter(texto: str) -> dict:
 
 
 def titulo(texto: str, reserva: str) -> str:
-    m = re.search(r"^# (.+)$", texto, re.M)
+    m = _RE_TITULO.search(texto)
     return m.group(1).strip() if m else reserva
 
 
@@ -69,15 +76,34 @@ def raws_de(fm: dict) -> list[str]:
 
 
 _CORTE_BLANDO = re.compile(r"(?<=\w)\xad(?:[ \t]*\r?\n[ \t]*)?(?=\w)")
+_AD_SCAN = re.compile(r"\xad(?:[ \t]*\r?\n[ \t]*)?")
+_WORD_CHAR = re.compile(r"\w").match
 
 
 def unir_guion_blando(texto: str) -> str:
-    """El texto como se lee impreso: las palabras que cortó el maquetador, unidas; el guion blando suelto, fuera."""
-    return _CORTE_BLANDO.sub("", texto).replace("\xad", "")
+    """El texto como se lee impreso: las palabras que cortó el maquetador, unidas; el guion blando suelto, fuera.
+
+    Mismo resultado que `_CORTE_BLANDO.sub("", texto).replace("\\xad", "")`, pero el barrido empieza por el guion
+    blando literal en vez de probar la mirada atrás en cada carácter, y un texto sin guion blando no se recorre."""
+    if "\xad" not in texto:
+        return texto
+    n = len(texto)
+
+    def _repl(m: re.Match) -> str:
+        a, b = m.start(), m.end()
+        if a > 0 and b < n and _WORD_CHAR(texto[a - 1]) and _WORD_CHAR(texto[b]):
+            return ""
+        return m.group(0)[1:]
+
+    return _AD_SCAN.sub(_repl, texto)
 
 
-def contar_raws(patron: str) -> dict[str, int]:
-    """Cuenta sobre texto normalizado. Usa el mismo motor de expresiones con y sin rg."""
+def contar_raws(patron: str, omitir: set[str] | None = None,
+                excluir_prefijos: tuple[str, ...] = ()) -> dict[str, int]:
+    """Cuenta sobre texto normalizado. Usa el mismo motor de expresiones con y sin rg.
+
+    `omitir` y `excluir_prefijos` saltan raws que quien llama descartaría igual: no se leen. Con el KB real, la
+    cuenta de cada raw se guarda en MEMORIA mientras el fichero no cambie."""
     voc = re.compile(patron, re.I)
     rg = shutil.which("rg")
     rutas = RAW.rglob("*.md")
@@ -91,12 +117,32 @@ def contar_raws(patron: str) -> dict[str, int]:
         )
         if resultado.returncode in (0, 1):
             rutas = (Path(os.fsdecode(p)) for p in resultado.stdout.split(b"\0") if p)
-    cuentas = {}
+    usar_cache = KB == _DEFAULT_KB
+    pendientes = []  # (rel, ruta, huella), en el orden de `rutas`
     for ruta in rutas:
-        texto = normalizar(ruta.read_text(encoding="utf-8", errors="replace"))
-        n = sum(1 for _ in voc.finditer(texto))
+        rel = ruta.relative_to(KB).as_posix()
+        if (omitir and rel in omitir) or (excluir_prefijos and rel.startswith(excluir_prefijos)):
+            continue
+        huella = None
+        if usar_cache:
+            st = ruta.stat()
+            huella = f"cuenta|{patron}|{rel}|{st.st_size}|{st.st_mtime_ns}"
+        pendientes.append((rel, ruta, huella))
+
+    def _contar(item: tuple) -> int:
+        _rel, ruta, huella = item
+        if huella is not None and huella in MEMORIA:
+            return MEMORIA[huella]
+        return len(voc.findall(normalizar(ruta.read_text(encoding="utf-8", errors="replace"))))
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        resultados = list(pool.map(_contar, pendientes, chunksize=16))
+    cuentas = {}
+    for (rel, _ruta, huella), n in zip(pendientes, resultados):
+        if huella is not None:
+            MEMORIA[huella] = n
         if n:
-            cuentas[ruta.relative_to(KB).as_posix()] = n
+            cuentas[rel] = n
     return cuentas
 
 
@@ -106,8 +152,11 @@ def normalizar(texto: str) -> str:
 
 def veces_del_ancla(texto_raw: str, ancla: str) -> int:
     """Cuenta el ancla en el texto normalizado."""
-    plano = lambda s: re.sub(r"\s+", " ", normalizar(s))
-    return plano(texto_raw).count(plano(ancla))
+    return _plano_ancla(texto_raw).count(_plano_ancla(ancla))
+
+
+def _plano_ancla(s: str) -> str:
+    return _RE_WS.sub(" ", normalizar(s))
 
 
 def memorizada(clave: str, rel: str, calcular):
@@ -122,13 +171,34 @@ def memorizada(clave: str, rel: str, calcular):
 def guardar_memoria() -> None:
     """Guarda las medidas cuyo fichero sigue igual; las de ficheros cambiados o borrados se tiran."""
     vigentes = {}
+    firmas: dict[str, str | None] = {}  # una sola llamada a stat() por raw, aunque tenga varias medidas
     for huella, valor in MEMORIA.items():
         _, rel, tam, fecha = huella.rsplit("|", 3)
-        p = KB / rel
-        if p.exists() and f"{p.stat().st_size}|{p.stat().st_mtime_ns}" == f"{tam}|{fecha}":
+        if rel not in firmas:
+            try:
+                st = (KB / rel).stat()
+                firmas[rel] = f"{st.st_size}|{st.st_mtime_ns}"
+            except OSError:
+                firmas[rel] = None
+        if firmas[rel] == f"{tam}|{fecha}":
             vigentes[huella] = valor
     CACHE.parent.mkdir(exist_ok=True)
     CACHE.write_text(json.dumps(vigentes, ensure_ascii=False), encoding="utf-8")
+
+
+def contar_palabras_raw(rel: str) -> int:
+    """`len(texto.split())` del raw; reutiliza la ficha en caché si ya está, y si no guarda la cuenta sola."""
+    if KB != _DEFAULT_KB:
+        return len((KB / rel).read_text(encoding="utf-8", errors="replace").split())
+    st = (KB / rel).stat()
+    sufijo = f"{rel}|{st.st_size}|{st.st_mtime_ns}"
+    huella_ficha = f"ficha|{palabras_partidas.MARCA_VERSION}|{sufijo}"
+    if huella_ficha in MEMORIA:
+        return MEMORIA[huella_ficha]["palabras"]
+    huella = f"palabras|{sufijo}"
+    if huella not in MEMORIA:
+        MEMORIA[huella] = len((KB / rel).read_text(encoding="utf-8", errors="replace").split())
+    return MEMORIA[huella]
 
 
 def ficha_raw(rel: str) -> dict:
@@ -143,7 +213,7 @@ def _ficha_raw(rel: str) -> dict:
     texto = md.read_text(encoding="utf-8", errors="replace")
     capa = meta.get("text_layer_fidelity", {}).get("per_thousand_words")
     partidas = palabras_partidas.medir(texto)["por_mil"]
-    con_pagina = bool(re.search(r"<!-- (pdf_)?page: \d+ -->", texto))
+    con_pagina = bool(_RE_PAGINA.search(texto))
     return {"capa": capa, "partidas": partidas, "pagina": con_pagina,
             "palabras": len(texto.split())}
 
@@ -316,6 +386,14 @@ def guardar_indice(sala: str, definicion: dict, out: list[str], fichas: set[str]
     return destino
 
 
+def leer_fuentes() -> list[tuple[Path, str]]:
+    """Las fichas de 02_wiki/fuentes en orden de nombre, leídas en paralelo."""
+    rutas = sorted(FUENTES.glob("*.md"))
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        textos = list(pool.map(lambda p: p.read_text(encoding="utf-8"), rutas, chunksize=32))
+    return list(zip(rutas, textos))
+
+
 def sala_por_listas(sala: str, definicion: dict) -> None:
     """Agrupa fichas y testigos por las listas declaradas."""
     miembros, testigos = definicion["miembros"], definicion.get("testigos", {})
@@ -324,14 +402,15 @@ def sala_por_listas(sala: str, definicion: dict) -> None:
     if faltan:
         sys.exit(f"miembros sin ficha en 02_wiki/fuentes/: {', '.join(faltan)}")
     dentro, propuestas = [], []
-    for f in sorted(FUENTES.glob("*.md")):
-        texto = f.read_text(encoding="utf-8")
+    etiqueta_prop = definicion.get("etiqueta_propuesta")
+    for f, texto in leer_fuentes():
         fm = frontmatter(texto)
         dominios = [d.strip() for d in fm.get("dominio", "").split("|")]
-        if f.stem not in miembros and definicion.get("etiqueta_propuesta") not in dominios:
+        if f.stem not in miembros and etiqueta_prop not in dominios:
             continue
-        fila = {"id": f.stem, "titulo": titulo(texto, f.stem), "estado": fm.get("estado", "?"),
-                "forma": fm.get("forma", "?"), "clave": f"{f.stem} {titulo(texto, f.stem)}",
+        t = titulo(texto, f.stem)
+        fila = {"id": f.stem, "titulo": t, "estado": fm.get("estado", "?"),
+                "forma": fm.get("forma", "?"), "clave": f"{f.stem} {t}",
                 "raws": [testigos[f.stem]] if f.stem in testigos else raws_de(fm)}
         if f.stem in miembros:
             fila["listas"] = " y ".join(listas[l]["etiqueta"] for l in miembros[f.stem])
@@ -374,9 +453,15 @@ def sala_por_listas(sala: str, definicion: dict) -> None:
     for ficha, lista in tramos.items():
         if ficha not in testigos:
             sys.exit(f"tramos de {ficha}: hace falta su testigo en `testigos`")
-        texto = (KB / testigos[ficha]).read_text(encoding="utf-8")
+        rel_t = testigos[ficha]
+        plano = None  # el testigo se lee y se normaliza una vez, y solo si alguna ancla no está en MEMORIA
         for t in lista:
-            n = veces_del_ancla(texto, t["ancla"])
+            def _calc_ancla(ancla=t["ancla"]):
+                nonlocal plano
+                if plano is None:
+                    plano = _plano_ancla((KB / rel_t).read_text(encoding="utf-8"))
+                return plano.count(_plano_ancla(ancla))
+            n = memorizada(f"ancla|{t['ancla']}", rel_t, _calc_ancla) if KB == _DEFAULT_KB else _calc_ancla()
             if n != 1:
                 sys.exit(f"tramo «{t['titulo']}» de {ficha}: el ancla sale {n} veces en {testigos[ficha]} (tiene que ser 1)")
     linea_tramos = lambda f: "".join(f"\n  - Leer: «{t['titulo']}» — {t['motivo']}. Empieza en «{t['ancla']}…»"
@@ -495,29 +580,33 @@ def generar(sala: str) -> None:
 
     dentro, propuestas, citados = [], [], set()
     fuera = {}  # raw -> ficha que lo cita y no está ni dentro ni propuesta
-    for f in sorted(FUENTES.glob("*.md")):
-        texto = f.read_text(encoding="utf-8")
+    etiqueta_sala, umbral_ficha = definicion["etiqueta"], definicion["umbral_ficha"]
+    for f, texto in leer_fuentes():
         fm = frontmatter(texto)
-        citados.update(raws_de(fm))
+        raws = raws_de(fm)
+        citados.update(raws)
         if f.stem in descartados:
             continue
-        etiquetada = definicion["etiqueta"] in [d.strip() for d in fm.get("dominio", "").split("|")]
+        etiquetada = etiqueta_sala in [d.strip() for d in fm.get("dominio", "").split("|")]
         veces = len(voc.findall(normalizar(texto)))
-        fila = {"id": f.stem, "titulo": titulo(texto, f.stem), "estado": fm.get("estado", "?"),
-                "forma": fm.get("forma", "?"), "raws": raws_de(fm), "veces": veces,
-                "clave": f"{f.stem} {titulo(texto, f.stem)}"}
+        t = titulo(texto, f.stem)
+        fila = {"id": f.stem, "titulo": t, "estado": fm.get("estado", "?"),
+                "forma": fm.get("forma", "?"), "raws": raws, "veces": veces,
+                "clave": f"{f.stem} {t}"}
         if etiquetada or f.stem in ratificados:
             dentro.append(fila)
-        elif veces >= definicion["umbral_ficha"]:
+        elif veces >= umbral_ficha:
             propuestas.append(fila)
         else:
-            for rel in fila["raws"]:
+            for rel in raws:
                 fuera.setdefault(rel, fila)
 
     sueltos = []
     excluir = tuple(definicion.get("excluir_carpetas", []))
     por_titulo = re.compile(definicion["titulo_patron"], re.I) if definicion.get("titulo_patron") else None
-    for rel, n in contar_raws(definicion["vocabulario"]).items():
+    # Lo que el bucle de abajo descarta siempre (citado por una ficha que ya está, o descartado) no hace falta contarlo.
+    omitir = (citados - set(fuera)) | descartados
+    for rel, n in contar_raws(definicion["vocabulario"], omitir=omitir, excluir_prefijos=excluir).items():
         nombrado = bool(por_titulo and por_titulo.search(Path(rel).stem))
         ficha_fuera = fuera.get(rel)
         if rel in citados and not ficha_fuera:
@@ -526,7 +615,7 @@ def generar(sala: str) -> None:
             continue  # otro de sus textos ya la propuso
         if rel in descartados or rel.startswith(excluir) or (n < 10 and not nombrado):
             continue
-        palabras = len((KB / rel).read_text(encoding="utf-8", errors="replace").split())
+        palabras = contar_palabras_raw(rel)
         por_mil = 1000.0 * n / max(palabras, 1)
         tramo = ""
         if not (por_mil >= definicion["umbral_raw_por_mil"] or nombrado or rel in ratificados):
